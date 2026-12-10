@@ -36,6 +36,17 @@ enum can_bus_state bus_state;
 static uint8_t can_autoretransmit = ENABLE;
 static can_txbuf_t txqueue = {0};
 
+// Minimum time between two bus-off recovery attempts. Avoids hammering the
+// peripheral when the bus stays faulty (e.g. shorted or no other node).
+#define BUSOFF_RECOVERY_INTERVAL_MS 100
+
+static uint32_t last_busoff_recovery = 0;
+
+// Private functions
+static ErrorStatus can_hw_start(void);
+static void can_tx_flush(void);
+static void can_check_busoff(void);
+
 
 // DLC code to byte count conversion
 int8_t hal_dlc_code_to_bytes(uint32_t hal_dlc_code)
@@ -150,7 +161,7 @@ void can_init(void)
     // Filter: accept ALL frames via global filter (no per-ID filter needed)
     can_handle.StdFilterSize = 0;
     can_handle.ExtFilterSize = 0;
-    can_handle.RxFifo0Size = 8;
+    can_handle.RxFifo0Size = CAN_RX_FIFO0_SIZE;
     can_handle.RxFifo0DataSize = FDCAN_DATA_BYTES_64;
     can_handle.RxFifo1Size = 0;
     can_handle.RxFifo1DataSize = FDCAN_DATA_BYTES_8;
@@ -166,6 +177,55 @@ void can_init(void)
 }
 
 
+// Configure the peripheral with the current settings and leave init mode.
+// Must be called right after FDCAN_DeInit().
+static ErrorStatus can_hw_start(void)
+{
+    // Apply current bitrate settings
+    can_handle.Prescaler = prescaler;
+    can_handle.SyncJumpWidth = sync_jump_width;
+    can_handle.TimeSeg1 = time_seg1;
+    can_handle.TimeSeg2 = time_seg2;
+    can_handle.DataPrescaler = data_prescaler;
+    can_handle.DataSyncJumpWidth = data_sync_jump_width;
+    can_handle.DataTimeSeg1 = data_time_seg1;
+    can_handle.DataTimeSeg2 = data_time_seg2;
+    can_handle.AutoRetransmission = can_autoretransmit;
+
+    // Initialize FDCAN
+    if (FDCAN_Init(FDCAN1, &can_handle) != SUCCESS)
+    {
+        return ERROR;
+    }
+
+    // Global filter: accept all standard+extended frames into RX FIFO0
+    FDCAN_ConfigGlobalFilter(FDCAN1,
+        FDCAN_ACCEPT_STD_IN_RX_FIFO0, FDCAN_ACCEPT_EXT_IN_RX_FIFO0,
+        FDCAN_FILTER_STD_REMOTE, FDCAN_FILTER_EXT_REMOTE);
+
+    // Configure timestamp
+    FDCAN_ConfigTSPrescaler(FDCAN1, FDCAN_TIMESTAMP_PRESC_16);
+    FDCAN_Config_TS(FDCAN1, FDCAN_TIMESTAMP_DISABLE);
+
+    // Configure Tx delay compensation for CAN FD
+    FDCAN_ConfigTxDelayCompensation(FDCAN1, can_handle.DataTimeSeg1, can_handle.DataTimeSeg1);
+    FDCAN_EnableTxDelayCompensation(FDCAN1);
+
+    // Start FDCAN
+    FDCAN_Start(FDCAN1);
+
+    return SUCCESS;
+}
+
+
+// Drop all frames waiting in the software TX queue
+static void can_tx_flush(void)
+{
+    txqueue.head = 0;
+    txqueue.tail = 0;
+}
+
+
 // Start the CAN peripheral
 void can_enable(void)
 {
@@ -174,34 +234,14 @@ void can_enable(void)
         // De-init first to clear state
         FDCAN_DeInit(FDCAN1);
 
-        // Apply current bitrate settings
-        can_handle.Prescaler = prescaler;
-        can_handle.SyncJumpWidth = sync_jump_width;
-        can_handle.TimeSeg1 = time_seg1;
-        can_handle.TimeSeg2 = time_seg2;
-        can_handle.DataPrescaler = data_prescaler;
-        can_handle.DataSyncJumpWidth = data_sync_jump_width;
-        can_handle.DataTimeSeg1 = data_time_seg1;
-        can_handle.DataTimeSeg2 = data_time_seg2;
+        can_tx_flush();
 
-        // Initialize FDCAN
-        FDCAN_Init(FDCAN1, &can_handle);
-
-        // Global filter: accept all standard+extended frames into RX FIFO0
-        FDCAN_ConfigGlobalFilter(FDCAN1,
-            FDCAN_ACCEPT_STD_IN_RX_FIFO0, FDCAN_ACCEPT_EXT_IN_RX_FIFO0,
-            FDCAN_FILTER_STD_REMOTE, FDCAN_FILTER_EXT_REMOTE);
-
-        // Configure timestamp
-        FDCAN_ConfigTSPrescaler(FDCAN1, FDCAN_TIMESTAMP_PRESC_16);
-        FDCAN_Config_TS(FDCAN1, FDCAN_TIMESTAMP_DISABLE);
-
-        // Configure Tx delay compensation for CAN FD
-        FDCAN_ConfigTxDelayCompensation(FDCAN1, can_handle.DataTimeSeg1, can_handle.DataTimeSeg1);
-        FDCAN_EnableTxDelayCompensation(FDCAN1);
-
-        // Start FDCAN
-        FDCAN_Start(FDCAN1);
+        if (can_hw_start() != SUCCESS)
+        {
+            error_assert(ERR_PERIPHINIT);
+            bus_state = OFF_BUS;
+            return;
+        }
 
         bus_state = ON_BUS;
         led_blue_on();
@@ -216,8 +256,43 @@ void can_disable(void)
     {
         FDCAN_Stop(FDCAN1);
         FDCAN_DeInit(FDCAN1);
+        // Do not replay frames that were queued for the old configuration
+        can_tx_flush();
         bus_state = OFF_BUS;
         led_green_on();
+    }
+}
+
+
+// The controller sets CCCR.INIT when it goes bus-off (no ACK, wiring fault,
+// wrong bitrate, ...). Unless INIT is cleared it never comes back on the bus,
+// which looks like a dead device from the host side.
+static void can_check_busoff(void)
+{
+    if (bus_state != ON_BUS)
+        return;
+
+    uint8_t bus_off = (FDCAN1->PSR & FDCAN_PSR_BO) ? 1 : 0;
+    uint8_t stuck_init = (FDCAN1->CCCR & FDCAN_CCCR_INIT) ? 1 : 0;
+
+    if (!bus_off && !stuck_init)
+        return;
+
+    uint32_t now = system_get_ticks();
+    if ((now - last_busoff_recovery) < BUSOFF_RECOVERY_INTERVAL_MS)
+        return;
+    last_busoff_recovery = now;
+
+    error_assert(bus_off ? ERR_CAN_BUSOFF : ERR_PERIPHINIT);
+
+    // Frames queued while the bus was down are stale: drop them instead of
+    // replaying a backlog once the bus recovers.
+    can_tx_flush();
+
+    FDCAN_DeInit(FDCAN1);
+    if (can_hw_start() != SUCCESS)
+    {
+        bus_state = OFF_BUS;
     }
 }
 
@@ -392,6 +467,15 @@ uint8_t is_can_msg_pending(uint8_t fifo)
 // Process data from CAN TX circular buffer
 void can_process(void)
 {
+    can_check_busoff();
+
+    // RX FIFO 0 overflowed (main loop could not drain it fast enough)
+    if (FDCAN_GetFlag(FDCAN1, FDCAN_FLAG_RX_FIFO0_MESSAGE_LOST) == SET)
+    {
+        FDCAN_ClearFlag(FDCAN1, FDCAN_FLAG_RX_FIFO0_MESSAGE_LOST);
+        error_assert(ERR_CANRXFIFO_OVERFLOW);
+    }
+
     while ((txqueue.tail != txqueue.head) &&
            (FDCAN_GetTxFifoFreeLevel(FDCAN1) > 0))
     {

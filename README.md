@@ -48,6 +48,13 @@ Note: Channel configuration commands must be sent before opening the channel. Th
 
 This firmware currently does not provide any ACK/NACK feedback for serial commands.
 
+## Robustness
+
+- Bus-off is recovered automatically: the controller re-enters normal operation and stale TX frames are dropped. The event is reported as bit 7 (`ERR_CAN_BUSOFF`) of the `E` error register.
+- The CAN RX FIFO is drained in bursts so it does not overflow while USB is busy, and message loss is reported as `ERR_CANRXFIFO_OVERFLOW`.
+- USB CDC buffering is reset on USB reset/re-enumeration, so a reset during an in-flight transfer cannot wedge the device→host direction.
+- An independent watchdog (≈3 s) and reset-on-fault handlers prevent a stuck firmware from requiring a power cycle.
+
 ## Building
 
 Firmware builds with GCC. Specifically, you will need gcc-arm-none-eabi, which

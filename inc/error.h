@@ -18,6 +18,7 @@ typedef enum _error_t
     ERR_FULLBUF_CANTX,
     ERR_FULLBUF_USBRX,
     ERR_FULLBUF_USBTX,
+    ERR_CAN_BUSOFF,
 
     ERR_MAX
 } error_t;

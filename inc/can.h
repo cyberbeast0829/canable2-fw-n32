@@ -45,6 +45,10 @@ enum can_bus_state {
 #define TXQUEUE_LEN     64    // Number of buffers allocated
 #define TXQUEUE_DATALEN 64    // CAN DLC length of data buffers (64 for CANFD)
 
+// FDCAN RX FIFO0 depth. Deeper than the previous 8 so bursts are not lost
+// while the main loop is busy with USB.
+#define CAN_RX_FIFO0_SIZE   16
+
 
 // Cirbuf structure for CAN TX frames
 typedef struct cantxbuf_ {

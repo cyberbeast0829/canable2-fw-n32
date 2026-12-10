@@ -11,6 +11,7 @@
 #include "usb_prop.h"
 #include "usb_desc.h"
 #include "usb_pwr.h"
+#include "usbd_cdc_if.h"
 
 /* Private variables */
 static uint8_t Request = 0;
@@ -142,6 +143,12 @@ void Virtual_Com_Port_Reset(void)
     USB_SetEpTxAddr(ENDP2, ENDP2_TXADDR);
     SetEPRxStatus(ENDP2, EP_RX_DIS);
     SetEPTxStatus(ENDP2, EP_TX_NAK);
+
+    /* Drop RX/TX buffering left over from the previous session. Without this
+     * a reset during an armed IN transfer leaves tx_active stuck and the
+     * device never transmits again. Deferred to cdc_process(): the rings are
+     * owned by the main loop. */
+    cdc_request_reset();
 
     USB_SetDeviceAddress(0);
     bDeviceState = ATTACHED;

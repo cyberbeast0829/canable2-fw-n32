@@ -25,6 +25,11 @@ char* fw_id = GIT_VERSION " " GIT_REMOTE "\r";
 uint8_t slcan_str[SLCAN_MTU];
 uint8_t slcan_str_index = 0;
 
+// Max CAN frames moved to USB per loop pass. Draining several frames keeps
+// the (small) hardware RX FIFO from overflowing under load, while the bound
+// guarantees the USB side is serviced regularly.
+#define CAN_RX_BURST_MAX    16
+
 
 int main(void)
 {
@@ -44,25 +49,31 @@ int main(void)
 
     while (1)
     {
+        system_watchdog_feed();
+
         led_process();
         can_process();
         cdc_process();
 
-        // Check for received CAN messages
-        if (is_can_msg_pending(FDCAN_RX_FIFO0))  // RX FIFO 0
+        // Drain the CAN RX FIFO (bounded, so USB keeps being serviced)
+        uint8_t processed = 0;
+        while (processed < CAN_RX_BURST_MAX &&
+               is_can_msg_pending(FDCAN_RX_FIFO0))  // RX FIFO 0
         {
             // Read CAN frame
-            if (can_rx(&rx_msg_header, rx_msg_data) == SUCCESS)
-            {
-                // Parse frame into SLCAN ASCII format
-                int32_t msg_len = slcan_parse_frame(msg_buf, &rx_msg_header, rx_msg_data);
+            if (can_rx(&rx_msg_header, rx_msg_data) != SUCCESS)
+                break;
 
-                // Transmit via USB CDC
-                if (msg_len > 0)
-                {
-                    cdc_transmit(msg_buf, msg_len);
-                }
+            // Parse frame into SLCAN ASCII format
+            int32_t msg_len = slcan_parse_frame(msg_buf, &rx_msg_header, rx_msg_data);
+
+            // Transmit via USB CDC
+            if (msg_len > 0)
+            {
+                cdc_transmit(msg_buf, msg_len);
             }
+
+            processed++;
         }
     }
 }

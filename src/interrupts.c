@@ -14,32 +14,33 @@ extern void USB_Istr(void);
 
 // System exception handlers
 
+// A fault used to spin here forever, which from the host side looks exactly
+// like a dead device. Reset instead: the device re-enumerates and is usable
+// again instead of requiring a power cycle.
+
 void NMI_Handler(void)
 {
-    while (1);
+    NVIC_SystemReset();
 }
 
 void HardFault_Handler(void)
 {
-    while (1)
-    {
-        // Fault indicator
-    }
+    NVIC_SystemReset();
 }
 
 void MemManage_Handler(void)
 {
-    while (1);
+    NVIC_SystemReset();
 }
 
 void BusFault_Handler(void)
 {
-    while (1);
+    NVIC_SystemReset();
 }
 
 void UsageFault_Handler(void)
 {
-    while (1);
+    NVIC_SystemReset();
 }
 
 void SVC_Handler(void)

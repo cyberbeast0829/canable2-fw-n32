@@ -42,6 +42,9 @@ void cdc_transmit(uint8_t *buf, uint16_t len);
 // CDC process function (call in main loop)
 void cdc_process(void);
 
+// Request clearing of CDC buffering from the USB reset ISR (handled in cdc_process)
+void cdc_request_reset(void);
+
 // CDC endpoint OUT callback (called from USB ISR)
 void CDC_EP1_OUT_Callback(void);
 

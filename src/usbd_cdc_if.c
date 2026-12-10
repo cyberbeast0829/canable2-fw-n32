@@ -22,12 +22,40 @@ static usbrx_buf_t rxbuf = {0};
 static usbtx_buf_t txbuf = {0};
 static uint8_t rx_packet_buf[CDC_DATA_FS_MAX_PACKET_SIZE];
 static volatile uint8_t tx_active = 0;
+static volatile uint8_t reset_request = 0;
+
+extern uint8_t slcan_str_index;  // defined in main.c
 
 
 // Called by EP1_IN_Callback when TX completes
 void cdc_tx_done(void)
 {
     tx_active = 0;
+}
+
+
+// Drop all CDC state belonging to the previous USB session. If a reset
+// happens while an IN transfer is armed, the completion callback never fires
+// and tx_active would stay stuck at 1, permanently blocking all further
+// device->host traffic.
+static void cdc_reset_state(void)
+{
+    rxbuf.head = 0;
+    rxbuf.tail = 0;
+    txbuf.head = 0;
+    txbuf.tail = 0;
+    tx_active = 0;
+    slcan_str_index = 0;
+    reset_request = 0;
+}
+
+
+// Called from the USB ISR (USB reset / wakeup). Only raise a flag here: the
+// rings are owned by the main loop, and rewinding their indices from interrupt
+// context could make cdc_process() replay stale packets of the old session.
+void cdc_request_reset(void)
+{
+    reset_request = 1;
 }
 
 
@@ -87,11 +115,7 @@ void usb_init(void)
     EXTI_InitPeripheral(&exti);
 
     // Initialize RX/TX buffers
-    rxbuf.head = 0;
-    rxbuf.tail = 0;
-    txbuf.head = 0;
-    txbuf.tail = 0;
-    tx_active = 0;
+    cdc_reset_state();
 
     // Initialize USB core
     USB_Init();
@@ -104,15 +128,26 @@ void usb_init(void)
 // CDC process: check for received data and process TX
 void cdc_process(void)
 {
+    // USB was reset: drop everything from the old session before touching
+    // the rings again
+    if (reset_request)
+    {
+        cdc_reset_state();
+        return;
+    }
+
     // Process received data from USB
     while (rxbuf.tail != rxbuf.head)
     {
+        // Abort this pass if a reset lands mid-parse; the next call cleans up
+        if (reset_request)
+            return;
+
         uint8_t *msg = rxbuf.buf[rxbuf.tail];
         uint32_t len = rxbuf.msglen[rxbuf.tail];
 
         // Feed each byte through SLCAN parser (character by character)
         extern uint8_t slcan_str[];
-        extern uint8_t slcan_str_index;
 
         for (uint32_t i = 0; i < len; i++)
         {
@@ -133,6 +168,10 @@ void cdc_process(void)
         rxbuf.tail = (rxbuf.tail + 1) % NUM_RX_BUFS;
     }
 
+    // Never arm stale data that was queued before a reset
+    if (reset_request)
+        return;
+
     // Process TX buffer - send data to USB if not busy
     if (!tx_active && txbuf.tail != txbuf.head)
     {
@@ -147,30 +186,39 @@ void cdc_process(void)
 
         if (available > 0)
         {
+            // The completion IRQ may fire as soon as the endpoint is armed.
+            // Mask it around the arm sequence and set tx_active first so the
+            // callback can never clear a flag the main loop sets afterwards.
+            NVIC_DisableIRQ(USB_FS_LP_IRQn);
+            tx_active = 1;
             // Use ODrive pattern: CopyUserToPMABuf + SetEpTxCnt + SetEpTxValid
             USB_CopyUserToPMABuf(&txbuf.data[txbuf.tail], ENDP1_TXADDR, available);
             USB_SetEpTxCnt(ENDP1, available);
             USB_SetEpTxValid(ENDP1);       // arm endpoint for transmission
             txbuf.tail = (txbuf.tail + available) % USBTXQUEUE_LEN;
-            tx_active = 1;
+            NVIC_EnableIRQ(USB_FS_LP_IRQn);
         }
     }
 }
 
 
-// CDC transmit: queue data for sending via USB
+// CDC transmit: queue data for sending via USB.
+// All-or-nothing: a frame that does not fit is dropped entirely so the host
+// never receives a truncated SLCAN line.
 void cdc_transmit(uint8_t *buf, uint16_t len)
 {
+    uint32_t used = (txbuf.head + USBTXQUEUE_LEN - txbuf.tail) % USBTXQUEUE_LEN;
+
+    if ((uint32_t)len > (USBTXQUEUE_LEN - 1 - used))
+    {
+        error_assert(ERR_FULLBUF_USBTX);
+        return;
+    }
+
     for (uint16_t i = 0; i < len; i++)
     {
-        uint32_t next_head = (txbuf.head + 1) % USBTXQUEUE_LEN;
-        if (next_head == txbuf.tail)
-        {
-            error_assert(ERR_FULLBUF_USBTX);
-            break;
-        }
         txbuf.data[txbuf.head] = buf[i];
-        txbuf.head = next_head;
+        txbuf.head = (txbuf.head + 1) % USBTXQUEUE_LEN;
     }
 }
 
@@ -178,6 +226,10 @@ void cdc_transmit(uint8_t *buf, uint16_t len)
 // EP1 OUT callback - called when USB host sends data to us
 void CDC_EP1_OUT_Callback(void)
 {
+    // NAK the endpoint while the PMA buffer is copied out, otherwise the next
+    // OUT packet can overwrite it mid-copy.
+    SetEPRxStatus(ENDP1, EP_RX_NAK);
+
     // Read received data from USB PMA using SIL layer
     // EP1 OUT: endpoint address = 0x01
     uint32_t len = USB_SilRead(0x01, rx_packet_buf);

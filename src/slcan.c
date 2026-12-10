@@ -263,13 +263,18 @@ int32_t slcan_parse_str(uint8_t *buf, uint8_t len)
     // Start parsing at second byte (skip command byte)
     uint8_t parse_loc = 1;
 
-    // Zero out identifier
-    frame_header.ID = 0;
-
     // Default to standard ID length
     uint8_t id_len = SLCAN_STD_ID_LEN;
     if (frame_header.IdType == FDCAN_EXTENDED_ID)
         id_len = SLCAN_EXT_ID_LEN;
+
+    // A truncated line must not be parsed: the bytes past `len` are leftovers
+    // from the previous command.
+    if (len < id_len + 2U)
+        return -1;
+
+    // Zero out identifier
+    frame_header.ID = 0;
 
     // Parse ID nibbles
     while (parse_loc <= id_len)
@@ -295,11 +300,20 @@ int32_t slcan_parse_str(uint8_t *buf, uint8_t len)
     if (bytes_in_msg < 0 || bytes_in_msg > 64)
         return -1;
 
-    // Parse data nibbles into bytes
-    for (uint8_t i = 0; i < bytes_in_msg; i++)
+    // Remote frames carry no payload (SLCAN encodes them as ID + DLC only),
+    // so only data frames need and must have 2 nibbles per byte.
+    if (frame_header.TxFrameType == FDCAN_DATA_FRAME)
     {
-        frame_data[i] = (buf[parse_loc] << 4) | buf[parse_loc + 1];
-        parse_loc += 2;
+        // Reject truncated payloads instead of reading stale bytes
+        if ((uint32_t)parse_loc + 2U * (uint32_t)bytes_in_msg > len)
+            return -1;
+
+        // Parse data nibbles into bytes
+        for (uint8_t i = 0; i < bytes_in_msg; i++)
+        {
+            frame_data[i] = (buf[parse_loc] << 4) | buf[parse_loc + 1];
+            parse_loc += 2;
+        }
     }
 
     // Queue frame for CAN transmission
