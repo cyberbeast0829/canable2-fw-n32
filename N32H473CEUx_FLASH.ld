@@ -3,15 +3,23 @@
 ** File        : N32H473CEUx_FLASH.ld
 ** Target      : Nations N32H473CEU7
 ** Flash       : 512KB
-** RAM         : 128KB (SRAM1: 112KB + SRAM2: 16KB, contiguous from 0x20000000)
+** RAM         : 144KB (SRAM1: 112KB + SRAM2: 32KB, contiguous from 0x20000000)
 *****************************************************************************
 */
 
 /* Entry Point */
 ENTRY(Reset_Handler)
 
-/* Highest address of the user mode stack */
-_estack = 0x20020000;    /* end of 128KB RAM (0x20000000 + 128K) */
+/* Stack top: end of the application RAM, i.e. below the .noinit region.
+ *
+ * Layout of the top of SRAM:
+ *   0x20023DF0..0x20023DFF  .noinit (survives a soft reset, must be ABOVE the
+ *                           stack: the stack grows down from 0x20023DF0 and
+ *                           would otherwise overwrite it before main() runs)
+ *   0x20023E00..0x20023FFF  ROM ISP vector table, built by dfu.c at jump time
+ *   0x20024000              end of SRAM
+ */
+_estack = 0x20023DF0;
 /* Generate a link error if heap and stack don't fit into RAM */
 _Min_Heap_Size = 0x400;       /* required amount of heap  */
 _Min_Stack_Size = 0x800;      /* required amount of stack */
@@ -19,7 +27,8 @@ _Min_Stack_Size = 0x800;      /* required amount of stack */
 /* Specify the memory areas */
 MEMORY
 {
-RAM (xrw)      : ORIGIN = 0x20000000, LENGTH = 128K
+RAM (xrw)      : ORIGIN = 0x20000000, LENGTH = 0x23DF0  /* code/data/bss/heap/stack */
+NOINIT (xrw)   : ORIGIN = 0x20023DF0, LENGTH = 0x10     /* survives a soft reset */
 FLASH (rx)     : ORIGIN = 0x08000000, LENGTH = 512K
 }
 
@@ -106,6 +115,18 @@ SECTIONS
   
   /* Uninitialized data section */
   . = ALIGN(4);
+
+  /* Variables that must survive a soft reset (e.g. dfu.c's cookie, declared
+   * with __attribute__((section(".bss.NO_INIT")))). NOLOAD => neither copied
+   * nor zeroed by the startup code. This must come before .bss, otherwise the
+   * *(.bss*) wildcard below would claim it and zero it. */
+  .noinit (NOLOAD) :
+  {
+    . = ALIGN(4);
+    *(.bss.NO_INIT)
+    . = ALIGN(4);
+  } >NOINIT
+
   .bss :
   {
     /* This is used by the startup in order to initialize the .bss section */

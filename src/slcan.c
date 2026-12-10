@@ -9,6 +9,7 @@
 #include "n32h47x_48x.h"
 #include "n32h47x_48x_conf.h"
 #include "can.h"
+#include "dfu.h"
 #include "error.h"
 #include "slcan.h"
 #include "system.h"
@@ -211,6 +212,15 @@ int32_t slcan_parse_str(uint8_t *buf, uint8_t len)
             cdc_transmit((uint8_t*)errstr, 26);
             return 0;
         }
+
+        // Enter the ROM DFU bootloader (no parameters). Does not return: the
+        // device resets and re-enumerates as a DFU device, so there is no
+        // response to send.
+        case 'F':
+            if (len > 1)
+                return -1;
+            dfu_request();
+            return 0;
 
         // Transmit data frame (standard 11-bit ID)
         case 't':

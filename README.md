@@ -33,6 +33,7 @@ This repository contains sources for the slcan CANable 2.0 firmware. This firmwa
 
 - `V` - Returns firmware version and remote path as a string
 - `E` - Returns error register
+- `F` - Enter the ROM USB DFU bootloader (no parameters; see below)
 
 Note: CANFD message lengths are as follows (expressed in hexadecimal):
 - `0-8`: Same as standard CAN
@@ -66,7 +67,33 @@ Your Linux distribution may also have a prebuilt package for `arm-none-eabi-gcc`
 
 ## Flashing with the Bootloader
 
-Plug in your CANable2 while pressing down the BOOT button. The blue LED should be dimly illuminated. Next, type `make flash` and your CANable will be updated to the latest firwmare. Unplug/replug the device after moving the boot jumper back, and your CANable will be up and running.
+Flash `build/canable2-n32-<version>.hex` with the Nations MCU Download Tool. The device can be put into the bootloader either by pressing the BOOT button at power-up or with the `F` command from a running firmware - see [v2.0 DFU Bootloader Instructions](#v20-dfu-bootloader-instructions) below. Unplug/replug the device after flashing and your CANable will be up and running.
+
+## v2.0 DFU Bootloader Instructions
+
+To upgrade the firmware of the CANable2-BL adapter via USB, follow the steps below:
+
+1. **Enter the bootloader.** Either power the device with the BOOT pad held down (short it to 3.3V while plugging in the USB cable; the blue LED stays dim), or - with the firmware already running - send a lone `F` (no parameters) over the serial port:
+
+   ```
+   printf 'F\r' > /dev/ttyACM0     # or type F + Enter in any serial terminal
+   ```
+
+   The PC then recognizes a DFU device named `Nationstech DFU` (VID:PID `19F5:4537`, USB DFU class).
+2. **Flash the firmware.** Flash `build/canable2-n32-<version>.hex` with the Nations MCU Download Tool.
+3. **Return to normal operation.** Unplug/replug the device - it will boot into the newly flashed firmware.
+
+`F` produces no response: the USB connection is dropped as part of the reset and the device re-enumerates as a DFU device, so a serial terminal has to be reopened after flashing.
+
+### How the ROM DFU hand-off works
+
+The bootloader is the one in the chip's system memory, i.e. exactly what the BOOT pad selects. `F` requests it with a cookie in RAM that survives a soft reset, and the jump is executed at the very start of `main()`, before any peripheral is initialised:
+
+- the boot ROM expects its own vector table at the top of SRAM (`0x20023E00` on the 144 KB part), so that area is reserved in the linker script and filled in right before the jump. If those stores fail, the jump is skipped and the application keeps running.
+- the interrupt vectors and the initial stack pointer differ between boot ROM V1.0 and V1.1, so the version word is read through the ROM's NVR helper.
+- the IWDG cannot be stopped once started; its period is widened to the maximum (~33 s at 32 kHz LSI) just before the jump so the boot ROM has time to take over. The boot ROM then keeps the watchdog from resetting the chip (verified: the device stays in DFU for minutes while idle).
+
+A device that does not enumerate any more still has to be recovered with the BOOT pad or SWD.
 
 
 ## License

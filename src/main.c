@@ -17,6 +17,7 @@
 #include "error.h"
 #include "printf.h"
 #include "usbd_cdc_if.h"
+#include "dfu.h"
 
 // Firmware identification
 char* fw_id = GIT_VERSION " " GIT_REMOTE "\r";
@@ -33,6 +34,10 @@ uint8_t slcan_str_index = 0;
 
 int main(void)
 {
+    // Must run before any peripheral is initialised: if the previous run asked
+    // for the DFU bootloader, this resets the chip state and jumps to it.
+    dfu_early_check();
+
     // Initialize peripherals
     system_init();
     can_init();
