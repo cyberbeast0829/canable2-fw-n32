@@ -64,6 +64,7 @@ typedef struct cantxbuf_ {
 void can_init(void);
 void can_enable(void);
 void can_disable(void);
+void can_auto_resume(void);
 void can_set_bitrate(enum can_bitrate bitrate);
 void can_set_data_bitrate(enum can_data_bitrate bitrate);
 void can_set_silent(uint8_t silent);

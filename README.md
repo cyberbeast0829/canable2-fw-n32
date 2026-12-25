@@ -52,9 +52,17 @@ This firmware currently does not provide any ACK/NACK feedback for serial comman
 ## Robustness
 
 - Bus-off is recovered automatically: the controller re-enters normal operation and stale TX frames are dropped. The event is reported as bit 7 (`ERR_CAN_BUSOFF`) of the `E` error register.
+- If the software TX queue stops making progress while the controller reports
+  no error state (for example a TX FIFO left full after a node power-cycle), the
+  controller is reinitialized after 100 ms and stale frames are dropped. This is
+  reported as bit 8 (`ERR_CAN_TXSTUCK`) of the `E` error register.
 - The CAN RX FIFO is drained in bursts so it does not overflow while USB is busy, and message loss is reported as `ERR_CANRXFIFO_OVERFLOW`.
 - USB CDC buffering is reset on USB reset/re-enumeration, so a reset during an in-flight transfer cannot wedge the device→host direction.
 - An independent watchdog (≈3 s) and reset-on-fault handlers prevent a stuck firmware from requiring a power cycle.
+- If the firmware is reset while the host has the channel open, the open
+  session is resumed automatically after boot with its previous bitrate, data
+  bitrate, silent and auto-retransmit settings. An explicit `C` clears this
+  state, so closing the channel still persists across a reset.
 
 ## Building
 

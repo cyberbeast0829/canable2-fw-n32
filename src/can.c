@@ -34,6 +34,9 @@ static uint32_t prescaler, sync_jump_width, time_seg1, time_seg2;
 static uint32_t data_prescaler, data_sync_jump_width, data_time_seg1, data_time_seg2;
 enum can_bus_state bus_state;
 static uint8_t can_autoretransmit = ENABLE;
+static uint8_t can_silent = 0;
+static enum can_bitrate can_bitrate_setting = CAN_BITRATE_1000K;
+static enum can_data_bitrate can_data_bitrate_setting = CAN_DATA_BITRATE_2M;
 static can_txbuf_t txqueue = {0};
 
 // Minimum time between two bus-off recovery attempts. Avoids hammering the
@@ -42,10 +45,37 @@ static can_txbuf_t txqueue = {0};
 
 static uint32_t last_busoff_recovery = 0;
 
+// A healthy bus drains the software queue as soon as the hardware TX FIFO
+// has room. If that stops for this long without bus-off/INIT being reported,
+// the TX path is stuck; reinitialize it instead of staying "silent" forever.
+#define CAN_TX_STALL_TIMEOUT_MS 100
+
+static uint32_t last_tx_progress_tick = 0;
+
+// Remember an open host session across a soft reset. A watchdog/fault reset
+// otherwise leaves the controller in the SLCAN "closed" state and the host,
+// which saw no USB error, keeps sending frames that can never be transmitted.
+// The linker script reserves .bss.NO_INIT for variables that survive reset.
+#define CAN_SESSION_MAGIC     0x43414E32UL
+#define CAN_SESSION_MAGIC_INV (~CAN_SESSION_MAGIC)
+
+typedef struct {
+    uint32_t magic;
+    uint32_t magic_inv;
+    uint8_t  bitrate;
+    uint8_t  data_bitrate;
+    uint8_t  silent;
+    uint8_t  autoretransmit;
+} can_session_cookie_t;
+
+static can_session_cookie_t can_session_cookie
+    __attribute__((section(".bss.NO_INIT")));
+
 // Private functions
 static ErrorStatus can_hw_start(void);
 static void can_tx_flush(void);
 static void can_check_busoff(void);
+static void can_restart_controller(void);
 
 
 // DLC code to byte count conversion
@@ -225,6 +255,23 @@ static void can_tx_flush(void)
     txqueue.tail = 0;
 }
 
+// Restart the controller while keeping the channel logically open.
+static void can_restart_controller(void)
+{
+    // Run exactly the same close -> open sequence a host gets from C then O.
+    // In particular can_enable() performs its own FDCAN_DeInit() before
+    // FDCAN_Init(); the extra reset made the difference between an internal
+    // restart that left the TX FIFO unusable and a working manual reopen.
+    if (bus_state == ON_BUS)
+    {
+        FDCAN_Stop(FDCAN1);
+        FDCAN_DeInit(FDCAN1);
+        can_tx_flush();
+        bus_state = OFF_BUS;
+    }
+    can_enable();
+}
+
 
 // Start the CAN peripheral
 void can_enable(void)
@@ -244,14 +291,59 @@ void can_enable(void)
         }
 
         bus_state = ON_BUS;
+        last_tx_progress_tick = system_get_ticks();
+        can_session_cookie.bitrate = (uint8_t)can_bitrate_setting;
+        can_session_cookie.data_bitrate = (uint8_t)can_data_bitrate_setting;
+        can_session_cookie.silent = can_silent;
+        can_session_cookie.autoretransmit = can_autoretransmit;
+        can_session_cookie.magic_inv = CAN_SESSION_MAGIC_INV;
+        can_session_cookie.magic = CAN_SESSION_MAGIC;
         led_blue_on();
     }
+}
+
+// After a soft reset, resume a session that the host had already opened.
+// An explicit SLCAN "C" clears the cookie above, so closing the channel
+// remains persistent.
+void can_auto_resume(void)
+{
+    if ((bus_state != OFF_BUS) ||
+        (can_session_cookie.magic != CAN_SESSION_MAGIC) ||
+        (can_session_cookie.magic_inv != CAN_SESSION_MAGIC_INV))
+    {
+        return;
+    }
+
+    // Restore the configuration the host had applied before the reset,
+    // otherwise the channel would reopen at the power-on defaults and the
+    // host could no longer change it once ON_BUS.
+    enum can_bitrate bitrate = (enum can_bitrate)can_session_cookie.bitrate;
+    enum can_data_bitrate data_bitrate =
+        (enum can_data_bitrate)can_session_cookie.data_bitrate;
+
+    if (((unsigned)bitrate >= (unsigned)CAN_BITRATE_INVALID) ||
+        ((data_bitrate != CAN_DATA_BITRATE_2M) &&
+         (data_bitrate != CAN_DATA_BITRATE_5M)))
+    {
+        // Corrupt cookie: drop the session instead of resuming with bad timing.
+        can_disable();
+        return;
+    }
+
+    can_set_bitrate(bitrate);
+    can_set_data_bitrate(data_bitrate);
+    can_set_silent(can_session_cookie.silent ? 1 : 0);
+    can_set_autoretransmit(can_session_cookie.autoretransmit ? ENABLE : DISABLE);
+    can_enable();
 }
 
 
 // Disable the CAN peripheral
 void can_disable(void)
 {
+    can_session_cookie.magic = 0;
+    can_session_cookie.magic_inv = 0;
+
     if (bus_state == ON_BUS)
     {
         FDCAN_Stop(FDCAN1);
@@ -289,11 +381,7 @@ static void can_check_busoff(void)
     // replaying a backlog once the bus recovers.
     can_tx_flush();
 
-    FDCAN_DeInit(FDCAN1);
-    if (can_hw_start() != SUCCESS)
-    {
-        bus_state = OFF_BUS;
-    }
+    can_restart_controller();
 }
 
 
@@ -301,6 +389,8 @@ static void can_check_busoff(void)
 void can_set_data_bitrate(enum can_data_bitrate bitrate)
 {
     if (bus_state == ON_BUS) return;
+
+    can_data_bitrate_setting = bitrate;
 
     switch (bitrate) {
         case CAN_DATA_BITRATE_2M:
@@ -325,6 +415,8 @@ void can_set_data_bitrate(enum can_data_bitrate bitrate)
 void can_set_bitrate(enum can_bitrate bitrate)
 {
     if (bus_state == ON_BUS) return;
+
+    can_bitrate_setting = bitrate;
 
     // CAN clock = 40MHz. Formula: baud = 40M / (prescaler * (TimeSeg1+TimeSeg2+1))
     switch (bitrate) {
@@ -399,7 +491,9 @@ void can_set_silent(uint8_t silent)
 {
     if (bus_state == ON_BUS) return;
 
-    if (silent) {
+    can_silent = silent ? 1 : 0;
+
+    if (can_silent) {
         can_handle.Mode = FDCAN_MODE_BUS_MONITORING;
     } else {
         can_handle.Mode = FDCAN_MODE_NORMAL;
@@ -476,6 +570,7 @@ void can_process(void)
         error_assert(ERR_CANRXFIFO_OVERFLOW);
     }
 
+    uint8_t made_progress = 0;
     while ((txqueue.tail != txqueue.head) &&
            (FDCAN_GetTxFifoFreeLevel(FDCAN1) > 0))
     {
@@ -486,12 +581,41 @@ void can_process(void)
         {
             // Advance tail pointer
             txqueue.tail = (txqueue.tail + 1) % TXQUEUE_LEN;
+            made_progress = 1;
         }
         else
         {
             // Transmission failed, stay on this buffer
             error_assert(ERR_CAN_TXFAIL);
             break;
+        }
+    }
+
+    if (bus_state == ON_BUS)
+    {
+        uint32_t now = system_get_ticks();
+        // No ACK / wiring fault / wrong bitrate makes the controller count TX
+        // errors and eventually go bus-off. Reaching bus-off can take longer
+        // than the stall timeout at low bitrates, so while the controller is
+        // in an error state let can_check_busoff() own the recovery and report
+        // ERR_CAN_BUSOFF instead of resetting it here every timeout.
+        uint8_t in_error_state =
+            ((FDCAN1->PSR & (FDCAN_PSR_EW | FDCAN_PSR_EP | FDCAN_PSR_BO)) != 0);
+
+        if ((txqueue.tail == txqueue.head) || made_progress)
+        {
+            last_tx_progress_tick = now;
+        }
+        else if (!in_error_state &&
+                 ((now - last_tx_progress_tick) >= CAN_TX_STALL_TIMEOUT_MS))
+        {
+            // The TX FIFO is full, or FDCAN_AddMsgToTxFifoQ keeps failing,
+            // even though the controller reports no error state.
+            // Drop stale frames just like bus-off recovery and restart.
+            error_assert(ERR_CAN_TXSTUCK);
+            can_tx_flush();
+            can_restart_controller();
+            last_tx_progress_tick = system_get_ticks();
         }
     }
 }

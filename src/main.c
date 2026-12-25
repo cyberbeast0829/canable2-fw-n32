@@ -47,6 +47,10 @@ int main(void)
     // Power-on blink sequence
     led_blue_blink(2);
 
+    // A reset while the host had the channel open must not leave the bridge
+    // permanently silent just because the host never re-sends "O".
+    can_auto_resume();
+
     // Storage for CAN RX message
     FDCAN_RxHeaderType rx_msg_header;
     uint8_t rx_msg_data[64] = {0};
